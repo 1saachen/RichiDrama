@@ -85,7 +85,7 @@ test('authenticated Draft HTTP workflow archives both stages, bills separately, 
     const shotId = Number(f.db.prepare("INSERT INTO storyboards(episode_id,storyboard_number,title,status,video_url,local_path,created_at,updated_at) VALUES(?,1,'test shot','completed','/static/existing.mp4','existing.mp4',?,?)").run(episodeId, at, at).lastInsertRowid);
     const body = { drama_id: projectId, storyboard_id: shotId, model: draft.MODEL, prompt: 'A blue paper boat', assets: [], duration: 4,
       aspect_ratio: '16:9', resolution: '720p', draft_mode: true, idempotency_key: 'draft-http-request-1' };
-    const safetyIdentifier = createHash('sha256').update(`neibumanju:${f.admin.id}`).digest('hex');
+    const safetyIdentifier = createHash('sha256').update(String(f.admin.id)).digest('hex');
     let source, final;
     await t.test('authentication, model gate, and preview archival', async () => {
       assert.equal((await f.request('POST', '/omni-video-jobs', body)).status, 401);
@@ -202,7 +202,7 @@ test('authenticated Draft HTTP workflow archives both stages, bills separately, 
       assert.equal(created.status, 201, JSON.stringify(created.body));
       await waitCompleted(created.body.data.video_generation_id, login.cookie);
       assert.equal(payloads.length, before + 1);
-      assert.equal(payloads[before].safety_identifier, createHash('sha256').update(`neibumanju:${other.id}`).digest('hex'));
+      assert.equal(payloads[before].safety_identifier, createHash('sha256').update(String(other.id)).digest('hex'));
       assert.notEqual(payloads[before].safety_identifier, safetyIdentifier);
     });
     await t.test('uncertain provider submission retains authorization and records reconciliation instead of retrying', async () => {

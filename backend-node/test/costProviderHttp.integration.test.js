@@ -126,7 +126,7 @@ test('project HTTP routes record image, TTS, video, upscale and interpolation at
       await delay(50);
     }
     assert.equal(videoRow.status, 'completed', videoRow.error_msg);
-    assert.equal(videoSafetyIdentifier, createHash('sha256').update(`neibumanju:${admin.id}`).digest('hex'));
+    assert.equal(videoSafetyIdentifier, createHash('sha256').update(String(admin.id)).digest('hex'));
     assert.equal(generationSubmits, 5);
     const videoCost = db.prepare("SELECT c.id,r.usage_json FROM cost_calls c JOIN cost_revisions r ON c.latest_revision_id=r.id WHERE c.service_type='video'").get();
     assert.equal(JSON.parse(videoCost.usage_json).output_token, 1000);

@@ -1139,9 +1139,8 @@ const VOLC_VIDEO_QUERY_PATH = '/contents/generations/tasks';
 function setArkVideoSafetyIdentifier(url, body, ownerUserId) {
   const endpoint = url.split(/[?#]/, 1)[0].replace(/\/$/, '');
   if (!endpoint.endsWith(VOLC_VIDEO_CREATE_PATH)) return;
-  // Ownerless legacy tasks use the application identifier.
-  const source = ownerUserId ? `neibumanju:${ownerUserId}` : 'neibumanju';
-  body.safety_identifier = createHash('sha256').update(source).digest('hex');
+  // User IDs are positive; zero represents an ownerless legacy task.
+  body.safety_identifier = createHash('sha256').update(String(ownerUserId ?? 0)).digest('hex');
 }
 
 // Providers and gateways wrap completion usage differently.  Keep the raw

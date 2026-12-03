@@ -259,7 +259,7 @@ test('authenticated submissions reject invalid assets before billing and preserv
     assert.equal(processed.length, 8);
     for (const { video_generation_id } of frameJobs) await originalProcess(db, log, video_generation_id);
     assert.equal(upstream.length, 4);
-    const expectedIdentifier = createHash('sha256').update(`neibumanju:${user.id}`).digest('hex');
+    const expectedIdentifier = createHash('sha256').update(String(user.id)).digest('hex');
     for (const capture of upstream) {
       assert.equal(capture.path, '/api/v3/contents/generations/tasks');
       assert.equal(capture.body.safety_identifier, expectedIdentifier);
