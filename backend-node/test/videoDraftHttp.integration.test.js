@@ -1,5 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
@@ -67,10 +68,10 @@ test('authenticated Draft HTTP workflow archives both stages, bills separately, 
     billing.savePriceBook(f.db, f.admin.id, { name: 'isolated Draft token price', status: 'published', items: [{ service_type: 'video', model: draft.MODEL, meter: 'output_token', unit_price: 0.001 }] });
     billing.adjustBalance(f.db, f.admin.id, f.admin.id, 100000, 'isolated draft fixture credits');
     const login = await f.request('POST', '/auth/login', { username: 'catalog-admin', password: 'fixture-password' }); cookie = login.cookie;
-    async function waitCompleted(id) {
+    async function waitCompleted(id, userCookie = cookie) {
       const deadline = Date.now() + 45000;
       while (Date.now() < deadline) {
-        const response = await f.request('GET', `/videos/${id}`, undefined, cookie);
+        const response = await f.request('GET', `/videos/${id}`, undefined, userCookie);
         assert.equal(response.status, 200, JSON.stringify(response.body));
         if (response.body.data.status === 'completed') return response.body.data;
         if (response.body.data.status === 'failed') assert.fail(JSON.stringify(response.body.data));
@@ -84,6 +85,7 @@ test('authenticated Draft HTTP workflow archives both stages, bills separately, 
     const shotId = Number(f.db.prepare("INSERT INTO storyboards(episode_id,storyboard_number,title,status,video_url,local_path,created_at,updated_at) VALUES(?,1,'test shot','completed','/static/existing.mp4','existing.mp4',?,?)").run(episodeId, at, at).lastInsertRowid);
     const body = { drama_id: projectId, storyboard_id: shotId, model: draft.MODEL, prompt: 'A blue paper boat', assets: [], duration: 4,
       aspect_ratio: '16:9', resolution: '720p', draft_mode: true, idempotency_key: 'draft-http-request-1' };
+    const safetyIdentifier = createHash('sha256').update(`neibumanju:${f.admin.id}`).digest('hex');
     let source, final;
     await t.test('authentication, model gate, and preview archival', async () => {
       assert.equal((await f.request('POST', '/omni-video-jobs', body)).status, 401);
@@ -94,6 +96,7 @@ test('authenticated Draft HTTP workflow archives both stages, bills separately, 
       source = await waitCompleted(created.body.data.video_generation_id);
       assert.equal(source.generation_mode, 'draft'); assert.equal(source.resolution, '480p');
       assert.equal(payloads[0].draft, true); assert.ok(source.local_path); assert.match(source.video_url, /^\/static\//);
+      assert.equal(payloads[0].safety_identifier, safetyIdentifier);
       const shot = f.db.prepare('SELECT status,video_url,local_path,active_video_generation_id FROM storyboards WHERE id=?').get(shotId);
       assert.equal(shot.status, 'completed'); assert.equal(shot.local_path, 'existing.mp4'); assert.equal(shot.active_video_generation_id, null);
       assert.equal(source.actual_points, 1);
@@ -152,7 +155,7 @@ test('authenticated Draft HTTP workflow archives both stages, bills separately, 
       const [a, b] = await Promise.all([1,2].map(() => f.request('POST', `/video-drafts/${source.id}/finalize`, {}, cookie)));
       assert.equal(a.status, 201, JSON.stringify(a.body)); assert.equal(b.status, 201, JSON.stringify(b.body));
       assert.equal(a.body.data.id, b.body.data.id); final = await waitCompleted(a.body.data.id);
-      assert.deepEqual(payloads[1], { model: draft.MODEL, content: [{ type: 'draft_task', draft_task: { id: 'draft-fixture-1' } }], resolution: '1080p', watermark: false });
+      assert.deepEqual(payloads[1], { model: draft.MODEL, content: [{ type: 'draft_task', draft_task: { id: 'draft-fixture-1' } }], resolution: '1080p', watermark: false, safety_identifier: safetyIdentifier });
       assert.equal(final.actual_points, 2); assert.equal(payloads.length, 2);
       assert.equal(f.db.prepare('SELECT active_video_generation_id FROM storyboards WHERE id=?').get(shotId).active_video_generation_id, final.id);
       const auths = f.db.prepare("SELECT id FROM billing_transactions WHERE type='authorization' AND reference_type IN ('omni_video_job','video_generation')").all();
@@ -185,6 +188,22 @@ test('authenticated Draft HTTP workflow archives both stages, bills separately, 
       const expired = await f.request('GET', '/video-drafts', undefined, cookie);
       assert.equal(expired.body.data[0].draft_expired, true); assert.ok(expired.body.data[0].video_url);
       assert.equal((await f.request('POST', `/video-drafts/${source.id}/final-quote`, {}, cookie)).status, 400);
+    });
+    await t.test('another account gets its own identifier even when sending a custom value', async () => {
+      const before = payloads.length;
+      const other = require('../src/services/authService').createUser(f.db, {
+        username: 'draft-distinct-actor', password: 'fixture-password', account_kind: 'platform_admin',
+      }, null);
+      billing.adjustBalance(f.db, f.admin.id, other.id, 100000, 'isolated second account credits');
+      const login = await f.request('POST', '/auth/login', { username: other.username, password: 'fixture-password' });
+      const created = await f.request('POST', '/omni-video-jobs', {
+        ...body, drama_id: null, storyboard_id: null, safety_identifier: safetyIdentifier,
+      }, login.cookie);
+      assert.equal(created.status, 201, JSON.stringify(created.body));
+      await waitCompleted(created.body.data.video_generation_id, login.cookie);
+      assert.equal(payloads.length, before + 1);
+      assert.equal(payloads[before].safety_identifier, createHash('sha256').update(`neibumanju:${other.id}`).digest('hex'));
+      assert.notEqual(payloads[before].safety_identifier, safetyIdentifier);
     });
     await t.test('uncertain provider submission retains authorization and records reconciliation instead of retrying', async () => {
       const callsBefore = payloads.length;
@@ -281,7 +300,7 @@ test('authenticated Draft HTTP workflow archives both stages, bills separately, 
       const final4k = await waitCompleted(a.body.data.id);
       assert.equal(final4k.resolution, '4k'); assert.equal(final4k.actual_points, 6.2);
       assert.equal(payloads.length, priorCalls + 1);
-      assert.deepEqual(payloads.at(-1), { model: draft.MODEL, content: [{ type: 'draft_task', draft_task: { id: preview.provider_task_id } }], resolution: '4k', watermark: false });
+      assert.deepEqual(payloads.at(-1), { model: draft.MODEL, content: [{ type: 'draft_task', draft_task: { id: preview.provider_task_id } }], resolution: '4k', watermark: false, safety_identifier: safetyIdentifier });
       const output = path.join(f.root, 'storage', final4k.local_path);
       assert.deepEqual(fs.readFileSync(output), media['/4k.mp4'], 'Archive must preserve the provider 10-bit HEVC bytes');
       const probe = spawnSync(require('../src/utils/ffmpegPath').getFfprobePath(), ['-v','error','-select_streams','v:0','-show_entries','stream=width,height,pix_fmt,codec_name','-of','json',output], { encoding: 'utf8', windowsHide: true });
@@ -291,6 +310,7 @@ test('authenticated Draft HTTP workflow archives both stages, bills separately, 
       assert.equal(native.status, 201, JSON.stringify(native.body));
       const native4k = await waitCompleted(native.body.data.video_generation_id);
       assert.equal(native4k.resolution, '4k'); assert.equal(payloads.at(-1).resolution, '4k'); assert.equal(payloads.at(-1).draft, undefined);
+      assert.equal(payloads.at(-1).safety_identifier, safetyIdentifier);
       await f.restart();
       const read = await f.request('GET', `/videos/${final4k.id}`, undefined, cookie);
       assert.equal(read.status, 200); assert.equal(read.body.data.resolution, '4k'); assert.equal(read.body.data.local_path, final4k.local_path);

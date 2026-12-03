@@ -1,5 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
@@ -258,7 +259,11 @@ test('authenticated submissions reject invalid assets before billing and preserv
     assert.equal(processed.length, 8);
     for (const { video_generation_id } of frameJobs) await originalProcess(db, log, video_generation_id);
     assert.equal(upstream.length, 4);
-    for (const capture of upstream) assert.equal(capture.path, '/api/v3/contents/generations/tasks');
+    const expectedIdentifier = createHash('sha256').update(`neibumanju:${user.id}`).digest('hex');
+    for (const capture of upstream) {
+      assert.equal(capture.path, '/api/v3/contents/generations/tasks');
+      assert.equal(capture.body.safety_identifier, expectedIdentifier);
+    }
     const media = ({ body }) => body.content.filter(item => item.type !== 'text').map(item => [
       item.role, Buffer.from(item.image_url.url.split(',')[1], 'base64').toString('utf8'),
     ]);

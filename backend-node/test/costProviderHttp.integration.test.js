@@ -1,5 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const http = require('node:http');
 const { once } = require('node:events');
 const { setTimeout: delay } = require('node:timers/promises');
@@ -20,6 +21,7 @@ test('project HTTP routes record image, TTS, video, upscale and interpolation at
   let provider;
   let base;
   let generationSubmits = 0;
+  let videoSafetyIdentifier;
   let disconnectSpeech = false;
   try {
     const png = await sharp({ create: { width: 32, height: 32, channels: 3, background: 'blue' } }).png().toBuffer();
@@ -31,7 +33,10 @@ test('project HTTP routes record image, TTS, video, upscale and interpolation at
       media[`/${name}.mp4`] = fs.readFileSync(file);
     }
     provider = http.createServer((req, res) => {
-      req.resume();
+      const videoRequest = req.method === 'POST' && req.url.endsWith('/contents/generations/tasks');
+      const chunks = [];
+      if (videoRequest) req.on('data', chunk => chunks.push(chunk));
+      else req.resume();
       req.on('end', () => {
         seen.push(req.url);
         if (media[req.url]) { res.writeHead(200, { 'content-type': 'video/mp4' }); res.end(media[req.url]); return; }
@@ -47,7 +52,8 @@ test('project HTTP routes record image, TTS, video, upscale and interpolation at
           if (disconnectSpeech) { disconnectSpeech = false; req.socket.destroy(); return; }
           res.writeHead(200, { 'content-type': 'audio/mpeg', 'x-request-id': 'fake-speech-request' });
           res.end(Buffer.from('isolated audio result'));
-        } else if (req.url.endsWith('/contents/generations/tasks')) {
+        } else if (videoRequest) {
+          videoSafetyIdentifier = JSON.parse(Buffer.concat(chunks)).safety_identifier;
           res.setHeader('content-type','application/json'); res.end(JSON.stringify({ video_url: base + '/source.mp4', usage: { completion_tokens: 1000 } }));
         } else if (req.url.includes('enhance-video-generative') || req.url.includes('video-frame-interpolation')) {
           const kind = req.url.includes('enhance') ? 'upscale' : 'interpolation';
@@ -120,6 +126,7 @@ test('project HTTP routes record image, TTS, video, upscale and interpolation at
       await delay(50);
     }
     assert.equal(videoRow.status, 'completed', videoRow.error_msg);
+    assert.equal(videoSafetyIdentifier, createHash('sha256').update(`neibumanju:${admin.id}`).digest('hex'));
     assert.equal(generationSubmits, 5);
     const videoCost = db.prepare("SELECT c.id,r.usage_json FROM cost_calls c JOIN cost_revisions r ON c.latest_revision_id=r.id WHERE c.service_type='video'").get();
     assert.equal(JSON.parse(videoCost.usage_json).output_token, 1000);
