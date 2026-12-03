@@ -2,6 +2,7 @@ const fetch = (...args) => costTransport.fetchSubmission(...args);
 // ? Go pkg/video + VideoGenerationService ????????? API??????(????)
 const fs = require('fs');
 const path = require('path');
+const { createHash } = require('node:crypto');
 const aiConfigService = require('./aiConfigService');
 let sharp; try { sharp = require('sharp'); } catch (_) { sharp = null; }
 const { uploadLocalImageToProxy, uploadToImageProxy } = require('./uploadService');
@@ -751,6 +752,7 @@ async function callVolcengineOmniVideoApi(config, log, opts) {
     duration: effectiveDuration,
     watermark: watermark != null ? Boolean(watermark) : false,
   };
+  setArkVideoSafetyIdentifier(url, body, opts.owner_user_id);
   if (opts.draft_mode === true) body.draft = true;
   if (resolution) body.resolution = resolution;
   if (seed != null) body.seed = Number(seed);
@@ -1134,6 +1136,13 @@ function getDefaultVideoConfig(db, preferredModel, options = {}) {
 const VOLC_VIDEO_CREATE_PATH = '/contents/generations/tasks';
 const VOLC_VIDEO_QUERY_PATH = '/contents/generations/tasks';
 
+function setArkVideoSafetyIdentifier(url, body, ownerUserId) {
+  const endpoint = url.split(/[?#]/, 1)[0].replace(/\/$/, '');
+  if (!endpoint.endsWith(VOLC_VIDEO_CREATE_PATH)) return;
+  // User IDs are positive; zero represents an ownerless legacy task.
+  body.safety_identifier = createHash('sha256').update(String(ownerUserId ?? 0)).digest('hex');
+}
+
 // Providers and gateways wrap completion usage differently.  Keep the raw
 // object intact for the billing normalizer, but record which documented or
 // observed envelope supplied it.  Never infer token counts from duration.
@@ -1156,6 +1165,7 @@ function extractVideoProviderUsage(data) {
 function sanitizeVideoProviderResponse(value, key = '') {
   // This function intentionally keeps only billing-relevant response shape.
   const normalizedKey = String(key).toLowerCase();
+  if (normalizedKey === 'safety_identifier') return '[redacted]';
   if (/(^|_)(authorization|api[_-]?key|access[_-]?token|bearer[_-]?token|secret|signature|credential)(_|$)/.test(normalizedKey)) return '[redacted]';
   if (/prompt|text|video_url|image_url|url|uri|path/.test(normalizedKey)) return '[redacted]';
   if (Array.isArray(value)) return value.map((item) => sanitizeVideoProviderResponse(item));
@@ -2669,6 +2679,7 @@ function summarizeMediaValueForLog(value) {
 function formatVideoPostBodyForLog(body) {
   if (!body || typeof body !== 'object') return body;
   const clone = JSON.parse(JSON.stringify(body));
+  if (clone.safety_identifier) clone.safety_identifier = '[redacted]';
 
   if (Array.isArray(clone.extra_body?.image)) {
     clone.extra_body.image = clone.extra_body.image.map((url, i) => `[${i}] ${summarizeMediaValueForLog(url)}`);
@@ -3857,7 +3868,7 @@ async function callVideoApi(db, log, opts) {
     service_type: 'video', authorization_id: opts.billing_authorization_id || row?.billing_authorization_id,
     user_id: row?.owner_user_id, drama_id: opts.drama_id || row?.drama_id,
     pricing_context: { ...(opts.resolution ? { resolution: opts.resolution } : {}), has_video_input: draftMeta ? !!draftMeta.has_video_input : !!(opts.reference_video_urls?.length || opts.video_url) },
-  }, () => executeVideoApi(db, log, opts));
+  }, () => executeVideoApi(db, log, opts, row?.owner_user_id));
 }
 /**
  * 中转站异步视频：火山兼容的 content 数组、只发 ratio（发 aspect_ratio 会被 422 拒绝）、
@@ -3957,7 +3968,7 @@ async function callRichbestVideoApi(db, config, log, opts, model) {
   return { task_id: taskId, status: 'processing', provider_request_id: created.requestId };
 }
 
-async function executeVideoApi(db, log, opts) {
+async function executeVideoApi(db, log, opts, ownerUserId) {
   const {
     prompt,
     model: preferredModel,
@@ -3992,6 +4003,7 @@ async function executeVideoApi(db, log, opts) {
     if (draftMeta.stage === 'final') {
       const body = require('./videoDraftService').providerFinalBody(db, opts.video_gen_id, model, opts.watermark);
       const url = buildVideoUrl(config, { defaultEndpoint: '/api/v3/contents/generations/tasks' });
+      setArkVideoSafetyIdentifier(url, body, ownerUserId);
       try {
         const result = await postJSONWithTimeout(url, { Authorization: 'Bearer ' + config.api_key, 'Idempotency-Key': draftMeta.request_key }, body, 600000);
         let data;
@@ -4124,6 +4136,7 @@ async function executeVideoApi(db, log, opts) {
 
   if (protocol === 'volcengine_omni' || draftMeta?.stage === 'draft') {
     return callVolcengineOmniVideoApi(config, log, {
+      owner_user_id: ownerUserId,
       draft_mode: opts.draft_mode,
       draft_request_key: opts.draft_request_key,
       ark_frame_roles: opts.ark_frame_roles,
@@ -4252,6 +4265,7 @@ async function executeVideoApi(db, log, opts) {
     duration: effectiveDuration,
     watermark: (watermark != null) ? Boolean(watermark) : false,
   };
+  if (isVolc) setArkVideoSafetyIdentifier(url, body, ownerUserId);
   if (resolution) body.resolution = resolution;
   if (seed != null) body.seed = Number(seed);
   if (camera_fixed != null && !(/seedance[-_]?2[-_]?0[-_]?mini/i.test(finalModel) && volcTaskType === 't2v')) {
