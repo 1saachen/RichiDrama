@@ -2,7 +2,7 @@ const fetch = (...args) => costTransport.fetchSubmission(...args);
 // ? Go pkg/video + VideoGenerationService ????????? API??????(????)
 const fs = require('fs');
 const path = require('path');
-const { createHash } = require('node:crypto');
+const { hashUserId } = require('./providerUserIdentifier');
 const aiConfigService = require('./aiConfigService');
 let sharp; try { sharp = require('sharp'); } catch (_) { sharp = null; }
 const { uploadLocalImageToProxy, uploadToImageProxy } = require('./uploadService');
@@ -1139,8 +1139,7 @@ const VOLC_VIDEO_QUERY_PATH = '/contents/generations/tasks';
 function setArkVideoSafetyIdentifier(url, body, ownerUserId) {
   const endpoint = url.split(/[?#]/, 1)[0].replace(/\/$/, '');
   if (!endpoint.endsWith(VOLC_VIDEO_CREATE_PATH)) return;
-  // User IDs are positive; zero represents an ownerless legacy task.
-  body.safety_identifier = createHash('sha256').update(String(ownerUserId ?? 0)).digest('hex');
+  body.safety_identifier = hashUserId(ownerUserId);
 }
 
 // Providers and gateways wrap completion usage differently.  Keep the raw

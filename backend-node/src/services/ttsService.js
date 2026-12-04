@@ -7,6 +7,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { randomUUID } = require('crypto');
+const { hashUserId } = require('./providerUserIdentifier');
 
 /**
  * 使用 MiniMax T2A v2 合成语音
@@ -137,6 +138,9 @@ function synthesizeWithDoubao(text, opts) {
   const endpoint = String(settings.endpoint || '/api/v1/tts');
   const base = (opts.baseUrl || 'https://openspeech.bytedance.com').replace(/\/+$/, '');
   const url = base + (endpoint.startsWith('/') ? endpoint : '/' + endpoint);
+  const parsed = new URL(url);
+  const officialEndpoint = parsed.protocol === 'https:' && !parsed.port && parsed.hostname === 'openspeech.bytedance.com'
+    && parsed.pathname === '/api/v1/tts';
   // 火山并发合成要求 speed/volume/pitch 范围 [1,100]，缺省 10
   const clampVolc = (v, dflt) => {
     const n = Number(v);
@@ -145,7 +149,7 @@ function synthesizeWithDoubao(text, opts) {
   };
   const body = JSON.stringify({
     app: { appid, token: 'access_token', cluster },
-    user: { uid: 'LocalMiniDrama' },
+    user: { uid: officialEndpoint ? hashUserId(opts.userId) : 'LocalMiniDrama' },
     audio: {
       voice_type: settings.voice_type || 'BV001',
       encoding: settings.encoding || 'mp3',
@@ -161,7 +165,6 @@ function synthesizeWithDoubao(text, opts) {
     },
   });
   return new Promise((resolve, reject) => {
-    const parsed = new URL(url);
     const mod = parsed.protocol === 'https:' ? https : http;
     const reqOpts = {
       hostname: parsed.hostname,
@@ -278,6 +281,7 @@ async function synthesize(db, log, { text, storyboard_id, config, storage_base, 
       apiKey: ttsConfig.api_key,
       baseUrl: ttsConfig.base_url,
       settings: ttsSettings,
+      userId: billingActor.id,
     });
   } else if (provider === 'openai' || ttsConfig.base_url) {
     ttsResult = await synthesizeWithOpenai(
