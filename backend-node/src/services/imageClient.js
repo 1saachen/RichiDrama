@@ -8,6 +8,8 @@ const storageLayout = require('./storageLayout');
 const taskService = require('./taskService');
 const { loadConfig } = require('../config');
 const { postJSONWithTimeout: postJSONRaw } = require('./aiClient');
+const { setArkImageSafetyIdentifier } = require('./providerUserIdentifier');
+const billingRequestContext = require('./billingRequestContext');
 const costTransport = require('./costTransport');
 const postJSONWithTimeout = (...args) => costTransport.submit(() => postJSONRaw(...args), args[2]);
 const seedance2AssetGuards = require('../utils/seedance2AssetGuards');
@@ -131,7 +133,7 @@ function inferProtocol(provider, model) {
  * @param {string} [imageServiceType] - 'image' 文本生成图片（角色/场景/道具），'storyboard_image' 分镜图片生成（支持参考图）；缺省为 'image'
  */
 function getDefaultImageConfig(db, preferredModel, preferredProvider, imageServiceType, options = {}) {
-  const tenantId = options.tenant_id || options.tenantId || require('./billingRequestContext').current()?.tenant_id;
+  const tenantId = options.tenant_id || options.tenantId || billingRequestContext.current()?.tenant_id;
   const scope = tenantId ? { ...options, tenant_id: tenantId } : options;
   const serviceType = imageServiceType || 'image';
   let configs = aiConfigService.listConfigs(db, serviceType, scope);
@@ -1427,7 +1429,7 @@ async function callImageApi(db, log, opts) {
     service_type: 'image', authorization_id: opts.billing_authorization_id || row?.billing_authorization_id,
     user_id: row?.owner_user_id, drama_id: opts.drama_id || row?.drama_id,
     pricing_context: { ...(opts.resolution ? { resolution: opts.resolution } : {}), has_video_input: !!(opts.reference_video_urls?.length || opts.video_url) },
-  }, () => executeImageApi(db, log, opts));
+  }, () => executeImageApi(db, log, opts, row?.owner_user_id));
 }
 /**
  * 中转站生图。供应商返回的是会过期的临时地址，所以在这里就完成本地转存，
@@ -1493,7 +1495,7 @@ async function callRichbestImageApi(db, config, log, opts) {
   };
 }
 
-async function executeImageApi(db, log, opts) {
+async function executeImageApi(db, log, opts, ownerUserId) {
   const {
     prompt,
     model: preferredModel,
@@ -1659,6 +1661,8 @@ async function executeImageApi(db, log, opts) {
     // Agnes Image 2.x：参考图放在 extra_body.image
     ...(isAgnes && resolvedRefs.length > 0 ? { extra_body: { image: resolvedRefs, response_format: 'url' } } : {}),
   };
+  const userId = ownerUserId ?? authorization?.user_id ?? billingRequestContext.current()?.actor?.id;
+  setArkImageSafetyIdentifier(url, body, userId);
   log.info('Image API request', {
     url: url.slice(0, 60),
     model,
@@ -1804,7 +1808,7 @@ function createAndGenerateImage(db, log, opts) {
     'SELECT owner_user_id FROM dramas WHERE id = ? AND deleted_at IS NULL'
   ).get(dramaIdNum);
   const ownerUserId = Number(opts.owner_user_id || dramaOwner?.owner_user_id) || null;
-  const tenantId = opts.tenant_id || require('./billingRequestContext').current()?.tenant_id
+  const tenantId = opts.tenant_id || billingRequestContext.current()?.tenant_id
     || (ownerUserId ? require('./tenantService').tenantForUser(db, ownerUserId)?.id : null) || null;
 
   let resourceId;
