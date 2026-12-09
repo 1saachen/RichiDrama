@@ -1,6 +1,12 @@
 # 工作日志
 
+### 2026-12-09 15:35（Asia/Shanghai）｜Seedance 模型选择名称
+
+- 正在调整视频能力接口的展示名称并验证两个选择入口，保留生成、权限、报价及历史记录使用的原始模型 ID。目标为部署到 main 的生产环境。
+
 ### 2026-12-09 13:17（Asia/Shanghai）｜接入 HappyWan 视频模型
+
+- 2026-12-09 15:07（Asia/Shanghai）｜已部署。main 提交 635376d3e500c2a25e8984d4e1336d2bdc550e74 通过 [Validation](https://github.com/1saachen/RichiDrama/actions/runs/48246450709) 和[生产版本验收](https://github.com/1saachen/RichiDrama/actions/runs/48248138524)。生产 /ready 返回该 SHA，数据库和前端健康。已启用服务器端连接，发布双型号专属秒价，生产管理员在 AI 工具和项目分镜两个实际页面展开「视频模型」，均确认两个选项可选。480p 四秒报价 120/180 积分，本次未提交生成。历史任务与账本未重算。
 
 - 2026-12-09 14:41（Asia/Shanghai）｜用户授权部署试用。本次交付两个型号及分镜视频路径；准备验证兼容性、提交并跟踪 main 的 Validation 与生产部署，到线上只读核验版本、健康和模型状态。部署前基线为 f2d979e，密钥仅按服务端私密配置流转。
 

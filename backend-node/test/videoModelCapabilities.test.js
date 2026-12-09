@@ -73,3 +73,11 @@ test('an exact model entry can narrow Fast source resolutions without expanding 
   assert.deepEqual(configuredModelLimits(settings, FAST_MODEL.toUpperCase()), { resolutions: ['720p', '1080p'] });
   assert.deepEqual(modelLimits(settings, {}, FAST_MODEL).resolutions, ['720p']);
 });
+test('Seedance selector labels preserve model variants and omit release numbers', () => {
+  const { seedanceDisplayName } = require('../src/services/videoModelCapabilities');
+  assert.equal(seedanceDisplayName('doubao-seedance-2-0-fast-260128'), 'Seedance 2.0 Fast');
+  assert.equal(seedanceDisplayName('doubao-seedance-2-5-260628'), 'Seedance 2.5');
+  assert.equal(seedanceDisplayName('doubao-seedance-2-5-flash-261115'), 'Seedance 2.5 Flash');
+  assert.equal(seedanceDisplayName('dreamina-seedance-2.0-mini'), 'Dreamina Seedance 2.0 Mini');
+  assert.equal(seedanceDisplayName('happywan-prime'), null);
+});

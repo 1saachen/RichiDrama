@@ -25,6 +25,14 @@ function parseSettings(raw) {
   try { return JSON.parse(raw); } catch (_) { return {}; }
 }
 
+function seedanceDisplayName(model) {
+  const match = /^(doubao|dreamina)-seedance-(\d+)[.-](\d+)((?:-[a-z]+)*)(?:-\d{6})?$/i.exec(model);
+  if (!match) return null;
+  const variant = match[4].replace(/-([a-z])/gi, (_, first) => ' ' + first.toUpperCase());
+  const brand = match[1].toLowerCase() === 'dreamina' ? 'Dreamina Seedance' : 'Seedance';
+  return `${brand} ${match[2]}.${match[3]}${variant}`;
+}
+
 function list(db, options = {}) {
   // A config can declare several models while choosing one default.  Expose
   // every declared model to creators so selecting a cheaper/safer SKU does
@@ -39,6 +47,7 @@ function list(db, options = {}) {
     return (models.length ? models : [item.name || `video-${item.id}`]).map((model) => ({
       config_id: item.id,
       model,
+      display_name: seedanceDisplayName(model) || undefined,
       provider: item.provider || '',
       supports: normalizeSupports(item, declared.supports || declared, model),
       limits: modelLimits(settings, declared, model, item),
@@ -191,6 +200,7 @@ function supportsAssets(supports, assets = []) {
 }
 
 module.exports = {
+  seedanceDisplayName,
   DEFAULT_CAPABILITIES,
   DEFAULT_LIMITS,
   list,
