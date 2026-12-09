@@ -1,3 +1,4 @@
+const happywan = require('./happywanVideo');
 const aiConfigService = require('./aiConfigService');
 const { VOLCENGINE_VIDEO_ASPECT_RATIOS } = require('./mediaAspectRatioSpec');
 
@@ -76,6 +77,7 @@ function configuredModelLimits(settings, model) {
 function modelLimits(settings, declared, model, config = null) {
   const protocol = String(config?.api_protocol || '').trim().toLowerCase();
   const provider = String(config?.provider || '').trim().toLowerCase();
+  if (happywan.applies(provider, model)) return happywan.limits;
   const usesVolcengineApi = protocol === 'volcengine' || protocol === 'volcengine_omni'
     || (!protocol && ['volces', 'volcengine', 'volc'].includes(provider));
   const relayProfile = String(config?.provider).toLowerCase() === 'richbest' ? require('./richbestProvider').videoProfile(model) : null;
@@ -145,6 +147,7 @@ function normalizeSupports(config, declared = {}, selectedModel = '') {
   const protocol = String(config.api_protocol || '').toLowerCase();
   const provider = String(config.provider || '').toLowerCase();
   const model = String(selectedModel || config.default_model || config.model || '').toLowerCase();
+  if (happywan.applies(provider, model)) return happywan.supports;
   if (provider === 'richbest' && require('./richbestProvider').videoProfile(model).key === 'vega') return {
     text_to_video: true, image_reference: { max: 0 }, first_last_frame: false,
     video_reference: false, video_extend: false, audio_reference: false, audio_driven: false, output_audio: true,

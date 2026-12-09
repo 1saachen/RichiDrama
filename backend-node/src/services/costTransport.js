@@ -32,7 +32,8 @@ function envelope(result, options = {}) {
 // 否则成本台账会把一次无法核实的调用记成已观测到 1 次请求。
 function relayEvidenceOptions(input) {
   const relay = require('./richbestProvider').isRichbest(input?.config);
-  return { noMeterFabrication: relay, ambiguousOnServerError: relay };
+  const measuredVideo = relay || input?.config?.provider === 'qianwenai-happywan';
+  return { noMeterFabrication: measuredVideo, ambiguousOnServerError: measuredVideo };
 }
 async function run(db, input, send) {
   const scope = { db, input, calls: [] };
@@ -43,7 +44,7 @@ async function run(db, input, send) {
     if (id && result && typeof result === 'object') {
       const usage = ledger.normalizeUsage(result.usage);
       ledger.record(db, id, {
-        status: result.error ? (scope.latest?.status === 'unknown' ? 'unknown' : 'failed') : result.task_id ? 'processing' : 'completed',
+        status: result.error ? ((result.ambiguous || scope.latest?.status === 'unknown') ? 'unknown' : 'failed') : result.task_id ? 'processing' : 'completed',
         usage: usage || (!noMeterFabrication && input.service_type === 'image' && result.image_url && !scope.latest?.usage?.image ? { image: 1, request: 1 } : null),
         provider_task_id: result.task_id, provider_request_id: result.provider_request_id,
       });

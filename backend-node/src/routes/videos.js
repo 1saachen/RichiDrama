@@ -1,3 +1,4 @@
+const happywan = require('../services/happywanVideo');
 const response = require('../response');
 const videoService = require('../services/videoService');
 const taskService = require('../services/taskService');
@@ -79,6 +80,10 @@ function routes(db, log) {
             });
           } catch (error) { return response.badRequest(res, error.message); }
         }
+        if (happywan.applies(capability.provider, modelForBilling) && (
+          (body.service_type && body.service_type !== 'video') ||
+          (body.ai_config_id && Number(body.ai_config_id) !== capability.config_id)
+        )) return response.badRequest(res, 'HappyWan 请求必须使用所选视频模型的计费连接');
         const billingTarget = require('../services/aiConfigService').resolveBillingTarget(db, body.service_type || 'video', modelForBilling, body.ai_config_id, aiOptions);
         const configForBilling = require('../services/aiConfigService').getConfig(db, billingTarget.config_id) || videoConfig;
         let settings = {}; try { settings = JSON.parse(configForBilling?.settings || '{}'); } catch (_) {}
@@ -97,6 +102,10 @@ function routes(db, log) {
             ...((Array.isArray(body.reference_audio_urls) && body.reference_audio_urls.length ? body.reference_audio_urls : [body.voice_reference_url]).filter(Boolean).map(() => ({ kind: 'audio', role: 'reference_audio' }))),
           ];
           try { richbest.assertVideoRequestShape({ model: modelForBilling, references: shape, params: body }); }
+          catch (error) { return response.badRequest(res, error.message); }
+        }
+        if (happywan.applies(billingTarget.provider, modelForBilling)) {
+          try { happywan.validateInput(body); }
           catch (error) { return response.badRequest(res, error.message); }
         }
         const meters = billing.activeMeters(db, req.auth, body.service_type || 'video', billingTarget.billing_key, billingTarget.provider);
@@ -129,6 +138,11 @@ function routes(db, log) {
           service_type: body.service_type || 'video', model: billingTarget.billing_key, provider_model: billingTarget.provider_model, provider: billingTarget.provider,
           usage, pricing_context: { has_video_input: hasVideoInput, resolution: body.resolution || '480p', has_audio: !!body.audio_url }, reference_type: 'video_generation', reference_id: body.drama_id || null, drama_id: body.drama_id || null, source_kind: 'video_generation', source_id: body.storyboard_id || null,
         });
+        if (authorization.reused && (happywan.applies(billingTarget.provider, modelForBilling) || authorization.snapshot?.pricing_context?.happywan_seconds_version === 1)) {
+          const prior = db.prepare('SELECT id, model, drama_id FROM video_generations WHERE owner_user_id=? AND billing_authorization_id=?').get(req.auth.id, authorization.authorization_id);
+          if (prior?.model !== modelForBilling || prior.drama_id !== dramaId || authorization.snapshot.reference_type !== 'video_generation') return response.badRequest(res, '此业务请求 ID 已被使用');
+          return response.success(res, videoService.getById(db, prior.id));
+        }
         const task = taskService.createTask(db, log, 'video_generation', String(body.drama_id || ''), req.auth.id, tenant?.id || null);
         const now = new Date().toISOString();
         const storyboardId = body.storyboard_id != null ? Number(body.storyboard_id) : null;
@@ -162,6 +176,7 @@ function routes(db, log) {
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, 'processing', ?, ?, ?)`
         ).run(dramaId, storyboardId, req.auth.id, tenant?.id || null, authorization.authorization_id, provider, prompt, model, duration, aspectRatio, resolution, upscaleResolution, targetFps, seed, cameraFixed, watermark, imageUrl, firstFrameUrl, lastFrameUrl, refImagesJson, task.id, now, now);
         const videoGenId = db.prepare('SELECT last_insert_rowid() as id').get().id;
+        if (happywan.applies(billingTarget.provider, modelForBilling)) db.prepare('UPDATE video_generations SET ai_config_id=? WHERE id=?').run(billingTarget.config_id, videoGenId);
         try {
           if (upscaleResolution) require('../services/videoUpscaleService').reserveForGeneration(db, videoGenId, upscaleResolution);
           if (targetFps) require('../services/videoInterpolationService').reserveForGeneration(db, videoGenId, targetFps);

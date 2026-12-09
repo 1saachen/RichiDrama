@@ -46,7 +46,15 @@ module.exports = function adminRoutes(db, log = console, cfg = {}) {
     }),
     saveProviderConnection: guarded((req, res) => {
       if (require('../services/aiConfigService').getVendorLockStatus(cfg).enabled) throw new Error('厂商锁定模式不允许修改供应商连接');
-      response.success(res, require('../services/providerConnectionService').save(db, req.auth.id, req.body || {}, req.params.id));
+      const providers = require('../services/providerConnectionService');
+      const happywan = require('../services/happywanVideo');
+      const connection = db.transaction(() => {
+        const saved = providers.save(db, req.auth.id, req.body || {}, req.params.id);
+        if (saved.provider !== happywan.PROVIDER || !saved.has_api_key || saved.bindings.length) return saved;
+        providers.importModels(db, req.auth.id, saved.id, { models: happywan.MODELS }, log);
+        return providers.view(db, providers.get(db, saved.id));
+      })();
+      response.success(res, connection);
     }),
     convertProviderConnection: guarded((req, res) => {
       if (require('../services/aiConfigService').getVendorLockStatus(cfg).enabled) throw new Error('厂商锁定模式不允许转换供应商连接');
@@ -297,7 +305,10 @@ module.exports = function adminRoutes(db, log = console, cfg = {}) {
     }),
     retryArchive: guardedAsync(async (req, res) => {
       const body = confirmed(req); const item = productionItem(req.params.id);
-      const result = await require('../services/videoService').archiveCompletedVideo(db, log, item.id);
+      const videos = require('../services/videoService');
+      const result = body.recover_provider_result === true
+        ? videos.recoverHappywanDownload(db, log, item.id)
+        : await videos.archiveCompletedVideo(db, log, item.id);
       billing.audit(db, req.auth.id, 'admin.production.retry_archive', 'video_generation', item.id, { reason: body.reason, idempotency_key: body.idempotency_key });
       response.success(res, result);
     }),

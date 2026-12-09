@@ -212,6 +212,7 @@ function proratedPoints(quantity, unitPrice, unitSize) {
   return Number(result);
 }
 
+const happywan = require('./happywanVideo');
 function quote(db, user, input) {
   const serviceType = String(input.service_type || '').trim(); const model = String(input.model || '').trim();
   if (!serviceType || !model) throw new Error('service_type 和 model 必填');
@@ -231,6 +232,10 @@ function quote(db, user, input) {
       && typeof rate.when?.has_video_input === 'boolean'
       && Object.entries(rate.when).every(([key, value]) => pricingContext[key] === value));
     if (!matching4k) throw new Error('Seedance 2.5 的 4K 价目缺失，请先同步并发布对应素材条件的 4K 价格');
+  }
+  if (serviceType === 'video' && happywan.applies(input.provider, input.provider_model || model)) {
+    if (!byMeter.has('second') || Object.keys(usage).some(meter => meter !== 'second')) throw new Error('HappyWan 请先发布按秒计费的模型价目');
+    pricingContext = { ...pricingContext, happywan_seconds_version: 1 };
   }
   const imageConditions = parseConditions(byMeter.get('image')?.conditions_json);
   if (seedreamPricing.enabled(imageConditions)) {
@@ -373,7 +378,7 @@ function snapshotCalculation(snapshot, actualUsage) {
   if (snapshot.image_request_finalized && (actualUsage?.image !== 1 || !actualUsage?.image_size)) {
     throw new Error('图片结算需要本地校验后的单张图片尺寸');
   }
-  const usage = normalizeUsage(actualUsage || snapshot.usage, !!require('./relayVideoBillingService').policy(snapshot)); let amount = 0;
+  const usage = normalizeUsage(actualUsage || snapshot.usage, !!require('./relayVideoBillingService').policy(snapshot) || snapshot.pricing_context?.happywan_seconds_version === 1); let amount = 0;
   const details = [];
   if ((snapshot.rates || []).some(rate => rate.meter === 'input_image' && seedreamPricing.enabled(rate.conditions))) {
     usage.input_image = snapshot.usage.input_image || 0;
@@ -655,10 +660,11 @@ function recoverCompletedVideoReconciliations(db) {
   for (const row of rows) {
     const auth = getAuthorization(db, row.billing_authorization_id);
     const relayPolicy = require('./relayVideoBillingService').policy(auth?.snapshot);
-    if (!require('./billingUsageService').hasTokenMeter(auth?.snapshot) && !relayPolicy) continue;
+    const happywanSeconds = auth?.snapshot?.pricing_context?.happywan_seconds_version === 1;
+    if (!require('./billingUsageService').hasTokenMeter(auth?.snapshot) && !relayPolicy && !happywanSeconds) continue;
     markPendingReconciliation(db, { id: row.owner_user_id, role: 'admin' }, row.billing_authorization_id, {
       provider_request_id: row.provider_task_id || `video-generation:${row.id}`,
-      reason: relayPolicy ? 'Vega 视频已完成但结算未落库；已恢复为待对账，需核验供应商真实秒数' : '视频已完成，但未取得供应商可核验 token 用量；已恢复为待对账',
+      reason: happywanSeconds ? 'HappyWan 视频已完成，需核验供应商实际秒数' : relayPolicy ? 'Vega 视频已完成但结算未落库；已恢复为待对账，需核验供应商真实秒数' : '视频已完成，但未取得供应商可核验 token 用量；已恢复为待对账',
     });
     recovered += 1;
   }

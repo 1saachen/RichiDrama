@@ -7,6 +7,7 @@ const aiConfigService = require('./aiConfigService');
 let sharp; try { sharp = require('sharp'); } catch (_) { sharp = null; }
 const { uploadLocalImageToProxy, uploadToImageProxy } = require('./uploadService');
 const imageClient = require('./imageClient');
+const happywan = require('./happywanVideo');
 const richbest = require('./richbestProvider');
 const { postJSONWithTimeout: postJSONRaw } = require('./aiClient');
 const costTransport = require('./costTransport');
@@ -53,6 +54,7 @@ function resolveVideoProtocol(config, modelHint) {
   // Provider identity is authoritative for the Richbest adapter. A stale
   // api_protocol from a previously selected preset must not bypass its request
   // filtering and send a different provider's payload to the relay endpoint.
+  if (provider === happywan.PROVIDER) return happywan.PROVIDER;
   if (provider === richbest.PROVIDER) return richbest.PROVIDER;
   const explicit = String(config.api_protocol || '').trim();
   let protocol = explicit.toLowerCase() || inferVideoProtocol(provider);
@@ -1282,6 +1284,7 @@ function buildQueryUrl(config, taskId) {
   const isVolc = p === 'volces' || p === 'volcengine' || p === 'volc';
   const isSora = proto === 'sora';
   if (isVolc) return getVolcVideoBase(config) + VOLC_VIDEO_QUERY_PATH + '/' + encodeURIComponent(taskId);
+  if (proto === happywan.PROVIDER) return config.base_url.replace(/\/+$/, '') + '/api/v1/tasks/' + encodeURIComponent(taskId);
   if (proto === 'agnes') return buildAgnesPollUrl(config, taskId);
   const base = (config.base_url || '').replace(/\/$/, '');
   let defaultEp;
@@ -4033,6 +4036,7 @@ async function executeVideoApi(db, log, opts, ownerUserId) {
     endpoint: config.endpoint || '(auto)',
   });
 
+  if (protocol === happywan.PROVIDER) return happywan.submit(db, config, { ...opts, model }, ownerUserId);
   if (protocol === 'jimeng_ai_api') {
     return callJimengAiApiVideo(config, log, {
       prompt,
@@ -4709,6 +4713,11 @@ async function executePollVideoTask(db, log, videoGenId, taskId, config, maxAtte
         continue;
       }
 
+      if (protocol === happywan.PROVIDER) {
+        const result = happywan.pollResult(data, sanitizeVideoProviderResponse(data));
+        if (result) return result;
+        continue;
+      }
       if (isDashScope) {
         const taskStatus = data?.output?.task_status;
         const videoUrl = parseDashScopeVideoUrl(data);
@@ -4801,6 +4810,7 @@ async function executePollVideoTask(db, log, videoGenId, taskId, config, maxAtte
       log.warn('Video poll request failed', { attempt, error: e.message });
     }
   }
+  if (protocol === happywan.PROVIDER) return { error: 'HappyWan 轮询超时，任务结果待核对', ambiguous: true, provider_request_id: taskId };
   return { error: '轮询供应商任务超时，未能确认视频结果；请稍后在历史记录中查看或重试' };
 }
 

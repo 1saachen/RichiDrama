@@ -222,7 +222,7 @@ function recover(db, log, id, actor) {
   return result(db, row.id, actor);
 }
 function resolveArchiveReconciliation(db, row) {
-  if (!row.billing_authorization_id || !record(db, row.id)) return;
+  if (!row.billing_authorization_id || (!record(db, row.id) && !require('./happywanVideo').applies(row.provider, row.model))) return;
   const usage = db.prepare('SELECT id FROM billing_usage_logs WHERE authorization_id=? LIMIT 1').get(row.billing_authorization_id);
   if (!usage) return;
   db.prepare(`UPDATE billing_reconciliation_cases SET status='resolved',resolved_at=?,resolved_by=NULL,resolution_json=?

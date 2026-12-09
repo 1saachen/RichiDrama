@@ -7,6 +7,7 @@ const videoTokenEstimate = require('./videoTokenEstimate');
 const { isSeedance2FamilyModel, resolveVideoProtocol } = require('./videoClient');
 // Seedance 2.0 publishes limits per media type. There is no separate
 // 12-item combined limit, so the combined ceiling is the sum of those limits.
+const happywan = require('./happywanVideo');
 const SHOT_ASSET_LIMITS = { total: 15, image: 9, video: 3, audio: 3 };
 
 const IMAGE_USAGES = new Set(['primary', 'identity', 'environment', 'style', 'prop', 'first_frame', 'last_frame', 'reference']);
@@ -97,6 +98,7 @@ function quote(db, body, payer) {
   const capability = capabilityService.resolve(db, model, [], tenantOptions);
   if (!capability.model || capability.model !== model) throw new Error('所选视频模型不可用');
   capabilityService.validateResolution(capability, body.resolution || '480p');
+  if (happywan.applies(capability.provider, model)) happywan.validateInput(body);
   if (capability.provider === 'richbest') require('./richbestProvider').assertVideoRequestShape({ model, params: body });
   const aiConfigs = require('./aiConfigService');
   const billing = require('./billingService');
@@ -176,6 +178,7 @@ function create(db, log, body, billingUser, savedVoices = null, savedResolutions
   if (input.length > 50) throw new Error('一次创作最多使用 50 个素材');
   const assets = prioritizePromptReferenceAssets(input.map((entry, ordinal) => resolveAsset(db, entry, ordinal, body.owner_user_id)), body.prompt_document, prompt);
   const capability = capabilityService.resolve(db, body.model, assets, tenantOptions);
+  if (happywan.MODELS.includes(body.model) && capability.model !== body.model) throw new Error('所选 HappyWan 视频模型不可用');
   if (!capability.model) throw new Error('请先在 AI 配置中启用视频模型');
   // Only background recovery receives the limits under which the job was admitted.
   const resolutionCapability = Array.isArray(savedResolutions) && capability.model === body.model
@@ -185,7 +188,11 @@ function create(db, log, body, billingUser, savedVoices = null, savedResolutions
   capabilityService.validateAspectRatio(capability, body.aspect_ratio);
   validateShotAssetLimits(assets, capability);
   const relayProfile = capability.provider === 'richbest' ? require('./richbestProvider').videoProfile(capability.model) : null;
-  if (relayProfile?.key === 'vega') {
+  if (happywan.applies(capability.provider, capability.model)) {
+    happywan.validateInput(body);
+    if (assets.some(asset => asset.requested_send && asset.type !== 'image')) throw new Error('当前 HappyWan 生成仅支持图片参考素材');
+    body.duration = happywan.duration(body.duration);
+  } else if (relayProfile?.key === 'vega') {
     if (assets.length) throw new Error('Vega 基础链路当前仅开放文生视频，请移除参考素材');
     require('./richbestProvider').assertVideoRequestShape({ model: capability.model, references: [], params: body });
     body.duration = Number(body.duration ?? 15);
@@ -282,6 +289,13 @@ function create(db, log, body, billingUser, savedVoices = null, savedResolutions
     service_type: 'video', model: billingTarget.billing_key, provider_model: billingTarget.provider_model, provider: billingTarget.provider, usage,
     pricing_context: { has_video_input: routed.some((asset) => asset.type === 'video' && asset.send_to_model), resolution: body.resolution || '480p', has_audio: !!inputValidation?.automatic_voice_url || routed.some((asset) => asset.type === 'audio' && asset.send_to_model), ...(reserveBasis ? { reserve: reserveBasis } : {}), ...(body.draft_mode === true ? { generation_mode: 'draft' } : {}) }, reference_type: 'omni_video_job', reference_id: body.shot_id || body.sequence_id || body.board_id || null, drama_id: body.drama_id || null, source_kind: body.draft_mode === true ? 'video_draft' : body.source_context === 'creative_board' ? 'creative_board' : body.source_context === 'single_video_tool' ? 'single_video_tool' : body.storyboard_id ? 'storyboard' : 'omni_sequence_shot', source_id: body.board_id || body.storyboard_id || body.shot_id || null,
   });
+  if (authorization?.reused && (happywan.applies(capability.provider, capability.model) || authorization.snapshot?.pricing_context?.happywan_seconds_version === 1)) {
+    const prior = db.prepare(`SELECT j.id omni_job_id, v.id video_generation_id, v.task_id, v.status, v.model resolved_model, v.drama_id
+      FROM video_generations v JOIN omni_video_jobs j ON j.video_generation_id=v.id
+      WHERE v.owner_user_id=? AND v.billing_authorization_id=?`).get(payer.id, authorization.authorization_id);
+    if (!prior || prior.resolved_model !== body.model || Number(prior.drama_id) !== Number(body.drama_id || 0)) throw new Error('此业务请求 ID 已被使用');
+    return prior;
+  }
   let task = null;
   let videoGenerationId = null;
   let jobId = null;
@@ -303,6 +317,7 @@ function create(db, log, body, billingUser, savedVoices = null, savedResolutions
     videoGenerationId = Number(result.lastInsertRowid);
   }
   const postProcess = { keep_original_audio: !!body.keep_original_audio, audio_volume: clamp(body.audio_volume, 0, 2, 1), audio_fade_seconds: clamp(body.audio_fade_seconds, 0, 10, 0) };
+  if (happywan.applies(capability.provider, capability.model)) db.prepare('UPDATE video_generations SET ai_config_id=? WHERE id=?').run(capability.config_id, videoGenerationId);
   const requestSnapshot = { source_context: body.source_context || null, board_id: body.board_id || null, idempotency_key: idempotencyKey || String(body.idempotency_key || '').trim() || null, prompt: modelPrompt, original_prompt: prompt, prompt_document: body.prompt_document || null, asset_selection_policy: assetSelectionPolicy, negative_prompt: body.negative_prompt || '', creation_mode: creationMode, model: capability.model, aspect_ratio: body.aspect_ratio || null, duration: body.duration || null, resolution: body.resolution || null, upscale_resolution: upscaleResolution, target_fps: targetFps, audio_strategy: body.audio_strategy || 'reference_only', post_process: postProcess, assets: routed.map(publicAsset) };
   if (inputValidation) requestSnapshot.input_validation = inputValidation;
   if (usesArkFrameRoles) requestSnapshot.ark_frame_roles_version = 1;
@@ -924,7 +939,10 @@ function generationHistoryDetail(db, videoGenerationId, actor) {
 function list(db, query = {}) {
   const storyboardId = Number(query.storyboard_id);
   const shotId = Number(query.shot_id);
+  const toolOnly = ['1', 'true'].includes(String(query.tool_only || '').toLowerCase());
+  const generationTime = toolOnly ? 'v.updated_at AS generation_updated_at,' : '';
   let sql = `SELECT j.*, v.status, v.video_url, v.local_path, v.poster_local_path, v.source_local_path, v.upscale_local_path,
+    ${generationTime}
     v.resolution, v.aspect_ratio, v.upscale_resolution, v.target_fps, v.upscale_status, v.interpolation_status,
     v.output_width, v.output_height, v.output_resolution, v.output_fps, v.output_duration_ms, v.error_msg, v.task_id, v.provider_task_id, v.billing_authorization_id, (SELECT charged_micro / 10000.0 FROM billing_usage_logs u WHERE u.authorization_id=v.billing_authorization_id LIMIT 1) AS actual_points, t.progress AS task_progress, t.message AS task_message, t.updated_at AS task_updated_at,
     s.active_video_generation_id, s.local_path AS storyboard_local_path, sequence_shot.omni_job_id AS sequence_current_omni_job_id
@@ -942,7 +960,7 @@ function list(db, query = {}) {
     filters.push(`((j.owner_user_id = ?${enabled}) OR v.drama_id IN (${projectAccess.projectIdsSql(db, query.owner_user_id)}))`);
     params.push(Number(query.owner_user_id));
   }
-  if (String(query.tool_only || '') === '1' || String(query.tool_only || '').toLowerCase() === 'true') {
+  if (toolOnly) {
     filters.push('COALESCE(v.drama_id, 0) = 0 AND j.sequence_id IS NULL AND j.shot_id IS NULL AND COALESCE(j.storyboard_id, v.storyboard_id) IS NULL');
   }
   if (Number.isInteger(storyboardId) && storyboardId > 0) {
@@ -959,8 +977,12 @@ function list(db, query = {}) {
   }
   if (filters.length) sql += ' WHERE ' + filters.join(' AND ');
   sql += ' ORDER BY j.id DESC LIMIT 100';
-  return db.prepare(sql).all(...params).map((item) => ({
+  return db.prepare(sql).all(...params).map(({ generation_updated_at, ...item }) => ({
     ...item,
+    // The tool's player versions a local file by updated_at. Archival updates
+    // the generation after the Omni submission row has already been written.
+    updated_at: item.status === 'completed' && item.local_path && generation_updated_at > item.updated_at
+      ? generation_updated_at : item.updated_at,
     provider_request_id: require('./videoRequestIdentityService').requestId(db, item),
     is_current: currentStoryboard
       ? (currentStoryboard.active_video_generation_id != null

@@ -249,7 +249,7 @@ function streamObjectByKey(cfg, localPath, req, res, options = {}) {
       // Preserve 416 from the object store. For other upstream failures,
       // return only the status and safe headers without provider body bytes.
       if (status < 200 || status >= 400) {
-        copyProxyHeaders(res, response.headers, fallbackType, cacheControl, privateResponse);
+        copyProxyHeaders(res, response.headers, fallbackType, 'no-store', privateResponse);
         clearProxyBodyHeaders(res);
         setResponseStatus(res, status || 502);
         response.once('end', () => {
@@ -449,6 +449,9 @@ function staticHandler(cfg, storageRoot, options = {}) {
     if (opts.privateCache || authorization) res.setHeader('Vary', 'Cookie, Authorization, X-LMD-Session');
   };
   return async (req, res, next) => {
+    // A missing or denied asset can become playable at the same URL after archival.
+    // Only a successful media response should receive the configured cache lifetime.
+    res.setHeader('Cache-Control', 'no-store');
     let key;
     try { key = normalizeStorageKey(decodeURIComponent(req.path).replace(/^\/+/, '')); }
     catch (_) { return res.status(400).end(); }
@@ -473,7 +476,13 @@ function staticHandler(cfg, storageRoot, options = {}) {
       // ours first so media responses are actually cacheable (kill repeated
       // full downloads on carousel/pager revisits).
       setMediaHeaders(res);
-      return res.sendFile(local);
+      // Apply Express's dotfile policy to the media key inside storage.
+      const root = fs.realpathSync(storageRoot);
+      return res.sendFile(path.relative(root, local), { root }, error => {
+        if (!error) return;
+        if (!res.headersSent) res.setHeader('Cache-Control', 'no-store');
+        next(error);
+      });
     }
     if (isOss(cfg)) {
       try {

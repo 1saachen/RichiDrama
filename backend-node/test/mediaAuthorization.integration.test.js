@@ -32,8 +32,8 @@ function request(server, pathname, options = {}) {
   });
 }
 
-test('static media is owner-scoped, private-cacheable, and keeps local Range support', async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lmd-static-auth-'));
+test('static media in a hidden workspace is owner-scoped, private-cacheable, and keeps local Range support', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), '.lmd-static-auth-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const db = new Database(path.join(root, 'auth.db'));
   db.exec(`
@@ -174,8 +174,12 @@ test('static media is owner-scoped, private-cacheable, and keeps local Range sup
     assert.equal(range.status, 206);
     assert.equal(range.headers['content-range'], 'bytes 2-5/10');
     assert.equal(range.body.toString(), '2345');
+    const rejectedRange = await request(server, url, { headers: { Authorization: `Bearer ${ownerSession}`, Range: 'bytes=100-' } });
+    assert.equal(rejectedRange.status, 416);
+    assert.equal(rejectedRange.headers['cache-control'], 'no-store');
     const foreign = await request(server, url, { headers: { Authorization: `Bearer ${otherSession}` } });
     assert.equal(foreign.status, 404);
+    assert.equal(foreign.headers['cache-control'], 'no-store');
     // A user-owned character cannot publish a foreign path through the global
     // library. The source record must belong to the same original owner.
     assert.equal((await request(server, `/static/${foreignGlobalKey}`, { headers: { Authorization: `Bearer ${otherSession}` } })).status, 404);

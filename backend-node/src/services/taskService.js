@@ -69,7 +69,8 @@ function releaseTaskAuthorization(db, taskId, reason) {
     if (!exists) continue;
     const columns = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((column) => column.name));
     if (!columns.has(taskColumn) || !columns.has('owner_user_id') || !columns.has('billing_authorization_id')) continue;
-    const row = db.prepare(`SELECT id, owner_user_id, billing_authorization_id FROM ${table} WHERE ${taskColumn}=?`).get(taskId);
+    const videoFields = table === 'video_generations' && columns.has('provider') && columns.has('model') ? ', provider, model' : '';
+    const row = db.prepare(`SELECT id, owner_user_id, billing_authorization_id${videoFields} FROM ${table} WHERE ${taskColumn}=?`).get(taskId);
     if (!row?.owner_user_id) continue;
     const tryVoid = (authorizationId, why) => {
       if (!authorizationId) return;
@@ -81,10 +82,11 @@ function releaseTaskAuthorization(db, taskId, reason) {
         // record is malformed; reconciliation tooling can repair that record.
       }
     };
-    const draftPending = table === 'video_generations'
-      && require('./videoDraftService').record(db, row.id)
+    const videoPending = table === 'video_generations'
+      && (require('./videoDraftService').record(db, row.id)
+        || require('./happywanVideo').applies(row.provider, row.model))
       && db.prepare("SELECT 1 FROM billing_reconciliation_cases WHERE authorization_id=? AND status='pending'").get(row.billing_authorization_id);
-    if (!draftPending) tryVoid(row.billing_authorization_id, reason || '异步任务失败，释放预授权');
+    if (!videoPending) tryVoid(row.billing_authorization_id, reason || '异步任务失败，释放预授权');
     // 视频任务还挂有独立的插帧/超分预授权，必须一并释放，否则会形成永久冻结
     if (table === 'video_generations' && row.id != null) {
       for (const stageTable of ['video_interpolation_jobs', 'video_upscale_jobs']) {

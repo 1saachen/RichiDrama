@@ -83,6 +83,7 @@ test('cold OSS static media forwards Range and HEAD without buffering the object
 
   const invalid = await fetch(base, { headers: { Range: 'bytes=99-' } });
   assert.equal(invalid.status, 416);
+  assert.equal(invalid.headers.get('cache-control'), 'no-store');
   assert.equal(invalid.headers.get('content-range'), 'bytes */10');
   assert.equal(invalid.headers.get('content-length'), '0');
   assert.equal(invalid.headers.get('content-encoding'), null);

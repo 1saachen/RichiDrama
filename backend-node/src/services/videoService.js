@@ -262,6 +262,7 @@ function playbackGeneration(db, id, storageRoot = null) {
   return { id: row.id, local_path: row.local_path, video_url: publicVideoUrl(null, row.local_path), poster_local_path: row.poster_local_path || null };
 }
 
+const happywan = require('./happywanVideo');
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
@@ -308,7 +309,7 @@ async function downloadVideoToLocal(storagePath, videoUrl, videoGenId, log, proj
     log.info('Video saved to local', { videoGenId, local_path: relativePath, projectSubdir: projectSubdir || '(root)' });
     return relativePath;
   } catch (e) {
-    log.warn('Download video error', { videoGenId, error: e.message });
+    log.warn('Download video error', { videoGenId, error: e.message, cause_code: e.cause?.code });
     return null;
   }
 }
@@ -549,6 +550,13 @@ function resolveStoragePath(cfg) {
     : path.join(process.cwd(), cfg.storage?.local_path || './data/storage');
 }
 
+function videoSettlementUsage(snapshot, raw) {
+  if (snapshot?.pricing_context?.happywan_seconds_version === 1) return happywan.actualUsage(raw);
+  return require('./relayVideoBillingService').policy(snapshot)
+    ? require('./relayVideoBillingService').actualUsage(snapshot, raw)
+    : require('./billingUsageService').textUsage(raw);
+}
+
 function settleGenerationBeforePostProcess(db, log, row, videoGenId, providerUsage, providerRequestId) {
   // Draft stages have no paid post-processing. Settle only after the final
   // local artifact is validated; an archive interruption retains its hold.
@@ -557,9 +565,7 @@ function settleGenerationBeforePostProcess(db, log, row, videoGenId, providerUsa
   try {
     const billing = require('./billingService');
     const auth = billing.getAuthorization(db, row.billing_authorization_id);
-    const usage = require('./relayVideoBillingService').policy(auth?.snapshot)
-      ? require('./relayVideoBillingService').actualUsage(auth.snapshot, providerUsage)
-      : require('./billingUsageService').textUsage(providerUsage);
+    const usage = videoSettlementUsage(auth?.snapshot, providerUsage);
     if (require('./billingUsageService').hasTokenMeter(auth?.snapshot) && !usage) {
       billing.markPendingReconciliation(db, { id: row.owner_user_id, role: 'admin' }, row.billing_authorization_id, {
         provider_request_id: providerRequestId || `video-generation:${videoGenId}`,
@@ -572,7 +578,8 @@ function settleGenerationBeforePostProcess(db, log, row, videoGenId, providerUsa
     }
   } catch (error) {
     log.error('[billing] generation settlement before interpolation failed', { video_gen_id: videoGenId, error: error.message });
-    if (require('./relayVideoBillingService').policy(require('./billingService').getAuthorization(db, row.billing_authorization_id)?.snapshot)) {
+    const snapshot = require('./billingService').getAuthorization(db, row.billing_authorization_id)?.snapshot;
+    if (snapshot?.pricing_context?.happywan_seconds_version === 1 || require('./relayVideoBillingService').policy(snapshot)) {
       require('./billingService').markPendingReconciliation(db, { id: row.owner_user_id, role: 'admin' }, row.billing_authorization_id, { provider_request_id: providerRequestId || row.provider_task_id, observed_usage: providerUsage || undefined, reason: error.message });
     }
   }
@@ -595,13 +602,19 @@ async function finalizeSuccessfulVideo(db, log, videoGenId, row, rowForAspect, v
       ? decodeURIComponent(String(videoUrl).slice('/static/'.length).split(/[?#]/)[0]).replace(/^\/+/, '')
       : null;
     if (localStaticPath && fs.existsSync(path.join(storagePath, localStaticPath))) localPath = localStaticPath;
-    else localPath = await downloadVideoToLocal(storagePath, videoUrl, videoGenId, log, projectSubdir);
+    else {
+      const maxAttempts = happywan.applies(row?.provider, row?.model) ? 3 : 1;
+      for (let attempt = 0; attempt < maxAttempts && !localPath; attempt++) {
+        if (attempt) await new Promise(resolve => setTimeout(resolve, attempt * 1000));
+        localPath = await downloadVideoToLocal(storagePath, videoUrl, videoGenId, log, projectSubdir);
+      }
+    }
     maybeNormalizeVideoAfterDownload(storagePath, localPath, rowForAspect, videoGenId, log);
     try {
       const sourceProbe = require('./videoMediaProbeService').probeVideoMedia(path.join(storagePath, localPath));
       const costAuth = row.billing_authorization_id ? require('./billingService').getAuthorization(db, row.billing_authorization_id) : null;
-      const measuredUsage = require('./relayVideoBillingService').policy(costAuth?.snapshot)
-        ? require('./relayVideoBillingService').actualUsage(costAuth.snapshot, providerUsage)
+      const measuredUsage = costAuth?.snapshot?.pricing_context?.happywan_seconds_version === 1 || require('./relayVideoBillingService').policy(costAuth?.snapshot)
+        ? videoSettlementUsage(costAuth.snapshot, providerUsage)
         : { millisecond: sourceProbe.duration_ms, ...(require('./costLedgerService').normalizeUsage(providerUsage) || {}) };
       require('./costLedgerService').forAuthorization(db, row.billing_authorization_id, {
         status: 'completed', usage: measuredUsage,
@@ -627,18 +640,22 @@ async function finalizeSuccessfulVideo(db, log, videoGenId, row, rowForAspect, v
   } catch (error) {
     log.warn('全能视频本地归档/后期处理失败', { video_gen_id: videoGenId, error: error.message });
     // No local bytes exist, so this is a genuine generation-delivery failure.
-    setVideoGenFailed(db, videoGenId, '视频下载或本地处理失败：' + error.message, new Date().toISOString(), { archiveFailure: !!require('./videoDraftService').record(db, videoGenId) });
+    setVideoGenFailed(db, videoGenId, '视频下载或本地处理失败：' + error.message, new Date().toISOString(), { archiveFailure: happywan.applies(row?.provider, row?.model) || !!require('./videoDraftService').record(db, videoGenId) });
     if (row?.task_id) taskService.updateTaskError(db, row.task_id, '视频下载或本地处理失败');
     return;
   }
   if (!localPath) {
-    setVideoGenFailed(db, videoGenId, '视频下载失败，供应商临时地址未能归档到本地', new Date().toISOString(), { archiveFailure: !!require('./videoDraftService').record(db, videoGenId) });
+    setVideoGenFailed(db, videoGenId, '视频下载失败，供应商临时地址未能归档到本地', new Date().toISOString(), { archiveFailure: happywan.applies(row?.provider, row?.model) || !!require('./videoDraftService').record(db, videoGenId) });
     if (row?.task_id) taskService.updateTaskError(db, row.task_id, '视频下载失败');
     return;
   }
   // Generation and interpolation are independent billable supplier calls.
   // Settle the first call once its bytes exist even if post-processing fails.
-  settleGenerationBeforePostProcess(db, log, row, videoGenId, providerUsage, providerRequestId);
+  // An original trial receipt can have an archive case and an already released hold.
+  // Recover its media and record supplier evidence without opening a second charge.
+  const releasedDownload = happywan.applies(row.provider, row.model) && pendingDownloadCase(db, row)
+    && db.prepare("SELECT 1 FROM billing_transactions WHERE authorization_id=? AND type='void'").get(row.billing_authorization_id);
+  if (!releasedDownload) settleGenerationBeforePostProcess(db, log, row, videoGenId, providerUsage, providerRequestId);
   // Persist the supplier output before any optional post-processing. Each
   // selected stage owns its own authorization and creates a new local file.
   try {
@@ -711,7 +728,7 @@ async function finalizeSuccessfulVideo(db, log, videoGenId, row, rowForAspect, v
       };
     }
   } catch (error) {
-    setVideoGenFailed(db, videoGenId, '视频后处理失败：' + error.message, new Date().toISOString(), { archiveFailure: !!require('./videoDraftService').record(db, videoGenId) });
+    setVideoGenFailed(db, videoGenId, '视频后处理失败：' + error.message, new Date().toISOString(), { archiveFailure: happywan.applies(row?.provider, row?.model) || !!require('./videoDraftService').record(db, videoGenId) });
     if (row.task_id) taskService.updateTaskError(db, row.task_id, '视频后处理失败');
     return;
   }
@@ -783,12 +800,14 @@ async function finalizeSuccessfulVideo(db, log, videoGenId, row, rowForAspect, v
   try { pruneSupersededVideoArtifacts(db, storagePath, videoGenId, localPath, log); }
   catch (error) { log.warn('Superseded video artifact cleanup failed', { video_generation_id: videoGenId, error: error.message }); }
   try {
-    if (row?.owner_user_id && row?.billing_authorization_id) {
+    if (releasedDownload) {
+      const usage = happywan.actualUsage(providerUsage);
+      db.prepare(`UPDATE billing_reconciliation_cases SET observed_usage_json=?, provider_request_id=COALESCE(?,provider_request_id)
+        WHERE authorization_id=? AND status='pending'`).run(JSON.stringify(usage), providerRequestId || row.provider_task_id, row.billing_authorization_id);
+    } else if (row?.owner_user_id && row?.billing_authorization_id) {
       const billing = require('./billingService');
       const auth = billing.getAuthorization(db, row.billing_authorization_id);
-      const usage = require('./relayVideoBillingService').policy(auth?.snapshot)
-        ? require('./relayVideoBillingService').actualUsage(auth.snapshot, providerUsage)
-        : require('./billingUsageService').textUsage(providerUsage);
+      const usage = videoSettlementUsage(auth?.snapshot, providerUsage);
       if (require('./billingUsageService').hasTokenMeter(auth?.snapshot) && !usage) {
         billing.markPendingReconciliation(db, { id: row.owner_user_id, role: 'admin' }, row.billing_authorization_id, {
           provider_request_id: providerRequestId || `video-generation:${videoGenId}`,
@@ -954,7 +973,7 @@ async function pollProviderTaskAndFinalize(db, log, videoGenId, row, rowForAspec
   } else if (polledVideo.ok) {
     await finalizeSuccessfulVideo(db, log, videoGenId, row, rowForAspect, polledVideo.video_url, 'after poll', pollResult.usage, pollResult.provider_request_id || providerTaskId, pollResult.provider_response_snapshot);
   } else {
-    setVideoGenFailed(db, videoGenId, polledVideo.error, now);
+    setVideoGenFailed(db, videoGenId, polledVideo.error, now, { unverifiedProviderResult: pollResult.ambiguous, providerRequestId: pollResult.provider_request_id, archiveFailure: options.recoveringDownload });
     if (row.task_id) taskService.updateTaskError(db, row.task_id, polledVideo.error);
     log.error('Video generation failed (after poll)', { id: videoGenId, error: polledVideo.error });
   }
@@ -1003,6 +1022,7 @@ async function resumePollForVideoGeneration(db, log, videoGenId) {
     videoGenId,
     provider_task_id: providerTaskId,
   });
+  const recoveringDownload = happywan.applies(row.provider, row.model) && !!pendingDownloadCase(db, row);
   try {
     let aspectForVideo = row.aspect_ratio;
     if (aspectForVideo) {
@@ -1010,15 +1030,45 @@ async function resumePollForVideoGeneration(db, log, videoGenId) {
       if (n) aspectForVideo = n;
     }
     const rowForAspect = { ...row, aspect_ratio: aspectForVideo || row.aspect_ratio };
-    await pollProviderTaskAndFinalize(db, log, videoGenId, row, rowForAspect, providerTaskId, config);
+    await pollProviderTaskAndFinalize(db, log, videoGenId, row, rowForAspect, providerTaskId, config, { recoveringDownload });
   } catch (err) {
     const now = new Date().toISOString();
-    setVideoGenFailed(db, videoGenId, err.message, now);
+    setVideoGenFailed(db, videoGenId, err.message, now, { archiveFailure: recoveringDownload });
     if (row.task_id) taskService.updateTaskError(db, row.task_id, err.message);
     log.error('Video generation resume poll error', { id: videoGenId, error: err.message });
   } finally {
     activeVideoPolls.delete(videoGenId);
   }
+}
+
+function pendingDownloadCase(db, row) {
+  return db.prepare(`SELECT 1 FROM billing_reconciliation_cases WHERE authorization_id=? AND status='pending'
+    AND reason LIKE '供应商已完成但媒体归档失败%'`).get(row.billing_authorization_id);
+}
+
+// A confirmed admin archive retry reads the existing receipt. It must never dispatch a new generation.
+function recoverHappywanDownload(db, log, id) {
+  const row = db.prepare('SELECT * FROM video_generations WHERE id=? AND deleted_at IS NULL').get(id);
+  if (!happywan.applies(row?.provider, row?.model) || !row.provider_task_id || !row.ai_config_id) {
+    throw new Error('缺少可恢复的 HappyWan 任务回执或原连接');
+  }
+  if (row.status === 'completed' || row.status === 'processing') return { id: row.id, status: row.status };
+  const auth = require('./billingService').getAuthorization(db, row.billing_authorization_id);
+  const closed = db.prepare(`SELECT 1 FROM billing_transactions WHERE authorization_id=?
+    AND (type='settlement' OR (type='void' AND COALESCE(reason,'') NOT IN ('视频下载失败','视频下载或本地处理失败')))`).get(row.billing_authorization_id);
+  if (row.status !== 'failed' || row.source_local_path || row.local_path || row.target_fps || row.upscale_resolution
+      || auth?.snapshot?.pricing_context?.happywan_seconds_version !== 1 || !pendingDownloadCase(db, row) || closed) {
+    throw new Error('仅支持恢复千问已完成、原预授权仍待归档对账的原片');
+  }
+  if (!require('./aiConfigService').getConfig(db, row.ai_config_id)) throw new Error('请先恢复此任务的原供应商连接');
+  db.transaction(() => {
+    const now = new Date().toISOString();
+    db.prepare("UPDATE video_generations SET status='processing', error_msg=NULL, updated_at=? WHERE id=? AND status='failed'").run(now, row.id);
+    if (row.task_id) db.prepare(`UPDATE async_tasks SET status='processing', error=NULL, completed_at=NULL,
+      message='正在恢复供应商原片', updated_at=? WHERE id=? AND status='failed'`).run(now, row.task_id);
+  })();
+  setImmediate(() => resumePollForVideoGeneration(db, log, row.id).catch(e => log.error('HappyWan 原片恢复失败', { id: row.id, error: e.message })));
+  return { id: row.id, status: 'processing' };
 }
 
 /** 启动时恢复 processing 视频任务；无 provider_task_id 的保留为可显式重试。 */
@@ -1029,6 +1079,15 @@ function resumeProcessingVideoGenerations(db, log) {
   // Legacy and hand-built schemas may lack the column entirely.
   const markerColumns = new Set(db.prepare('PRAGMA table_info(video_generations)').all().map((c) => c.name));
   if (markerColumns.has('provider_submit_started_at')) {
+    if (markerColumns.has('provider')) {
+      const uncertain = db.prepare(`SELECT id, task_id FROM video_generations WHERE provider=? AND provider_submit_started_at IS NOT NULL
+        AND status='processing' AND provider_task_id IS NULL AND deleted_at IS NULL`).all(happywan.PROVIDER);
+      for (const row of uncertain) {
+        const message = '服务重启，HappyWan 提交回执待核对';
+        setVideoGenFailed(db, row.id, message, new Date().toISOString(), { unverifiedProviderResult: true });
+        if (row.task_id) taskService.updateTaskError(db, row.task_id, message);
+      }
+    }
     const clearedSubmits = db.prepare(`UPDATE video_generations SET provider_submit_started_at = NULL
       WHERE provider_submit_started_at IS NOT NULL`).run().changes;
     if (clearedSubmits) log.info('Cleared stale provider submit markers', { count: clearedSubmits });
@@ -1311,10 +1370,12 @@ async function processVideoGeneration(db, log, videoGenId) {
     let referenceAudioUrls;
     let inputValidationVersion;
     let usesArkFrameRoles = false;
+    let happywanFrames = false;
     try {
       const omni = db.prepare('SELECT id, request_snapshot_json FROM omni_video_jobs WHERE video_generation_id = ?').get(Number(videoGenId));
       if (omni) {
         const requestSnapshot = JSON.parse(omni.request_snapshot_json || '{}');
+        happywanFrames = happywan.applies(config.provider, row.model) && requestSnapshot.creation_mode === 'first_last_frame';
         usesArkFrameRoles = requestSnapshot.ark_frame_roles_version === 1;
         referenceImageInputs = loadOmniReferenceImageInputs(db, videoGenId, reference_urls || [], usesArkFrameRoles);
         referenceVideoUrls = await loadOmniReferenceVideoUrls(db, cfg, storageLocalPath, videoGenId, log);
@@ -1344,7 +1405,7 @@ async function processVideoGeneration(db, log, videoGenId) {
     }
     // 优先使用分镜自身的镜头时长（storyboard.duration），其次用 video_generations.duration
     let effectiveDuration = row.duration || null;
-    if (row.storyboard_id) {
+    if (row.storyboard_id && !happywan.applies(config.provider, row.model)) {
       const sb = db.prepare('SELECT duration FROM storyboards WHERE id = ?').get(row.storyboard_id);
       if (sb && sb.duration > 0) {
         effectiveDuration = sb.duration;
@@ -1402,10 +1463,10 @@ async function processVideoGeneration(db, log, videoGenId) {
       drama_id: row.drama_id,
       storyboard_id: row.storyboard_id || undefined,
       image_url: hasOmniRefs || usesArkFrameRoles ? undefined : row.image_url,
-      first_frame_url: usesArkFrameRoles || !hasOmniRefs ? row.first_frame_url : undefined,
-      last_frame_url: usesArkFrameRoles || !hasOmniRefs ? row.last_frame_url : undefined,
+      first_frame_url: happywanFrames || usesArkFrameRoles || !hasOmniRefs ? row.first_frame_url : undefined,
+      last_frame_url: happywanFrames || usesArkFrameRoles || !hasOmniRefs ? row.last_frame_url : undefined,
       ark_frame_roles: usesArkFrameRoles,
-      reference_urls: usesArkFrameRoles ? null : reference_urls,
+      reference_urls: happywanFrames || usesArkFrameRoles ? null : reference_urls,
       reference_video_urls: referenceVideoUrls,
       reference_image_inputs: referenceImageInputs,
       voice_reference_url: voiceReferenceUrl,
@@ -1420,7 +1481,7 @@ async function processVideoGeneration(db, log, videoGenId) {
     // The submit outcome is known from here on, so the cancel guard stands
     // down: provider_task_id is either stored or definitively absent. The
     // finally below repeats this for the throwing path.
-    db.prepare('UPDATE video_generations SET provider_submit_started_at = NULL WHERE id = ?').run(Number(videoGenId));
+    if (!happywan.applies(config.provider, row.model)) db.prepare('UPDATE video_generations SET provider_submit_started_at = NULL WHERE id = ?').run(Number(videoGenId));
     const now2 = new Date().toISOString();
     if (result.error) {
       // 写请求终态未知时不释放预授权：建对账让管理员按供应商用量核实（见 setVideoGenFailed）。
@@ -1456,7 +1517,7 @@ async function processVideoGeneration(db, log, videoGenId) {
       // then settled an already-released authorization and pulled the account's
       // frozen total below its open reservations.
       const claimed = db.prepare(
-        'UPDATE video_generations SET status = ?, provider_task_id = ?, updated_at = ? WHERE id = ? AND status = ?'
+        'UPDATE video_generations SET status = ?, provider_task_id = ?, provider_submit_started_at = NULL, updated_at = ? WHERE id = ? AND status = ?'
       ).run('processing', result.task_id, now2, videoGenId, 'processing');
       if (!claimed.changes) {
         const localStatus = db.prepare('SELECT status FROM video_generations WHERE id = ?').get(Number(videoGenId))?.status || null;
@@ -1626,6 +1687,7 @@ module.exports = {
   startPendingVideoArchiveRetry,
   resumeProcessingVideoGenerations,
   resumePollForVideoGeneration,
+  recoverHappywanDownload,
   reconcileUnarchivedCompletedVideos,
   resumePostprocessVideoGeneration,
   resumeResolvedPostprocessVideoGeneration,
